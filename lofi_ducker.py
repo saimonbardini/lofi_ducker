@@ -45,6 +45,10 @@ VOLUME_REDUZIDO = 0.15
 ESPERA_PARA_VOLTAR = 1.5
 
 INTERVALO = 0.5  # segundos entre verificações
+
+# Enquanto abaixado, reaplica a redução a cada N segundos (pega vídeos novos,
+# anúncios e casos em que o YouTube devolveu o volume por conta própria).
+REAPLICAR_A_CADA = 2.0
 # ======================================
 
 DEBUG = "--debug" in sys.argv
@@ -89,7 +93,8 @@ def app_vigiado_tocando():
     nomes = {nome_do_processo(p) for p in pids_tocando_audio()}
     nomes.discard("")
     if DEBUG and nomes:
-        print("  tocando áudio agora:", ", ".join(sorted(nomes)))
+        print(time.strftime("%H:%M:%S"), " tocando áudio agora:",
+              ", ".join(sorted(nomes)))
     return any(n in nomes for n in APPS_VIGIADOS)
 
 
@@ -97,9 +102,19 @@ def js_abaixar():
     if MODO == "pausar":
         return ("document.querySelectorAll('video').forEach(v=>{"
                 "if(!v.paused){v.dataset.duckPaused='1';v.pause();}});")
+    # O player do YouTube às vezes reaplica o próprio volume no <video>
+    # (volume estável, anúncios, troca de qualidade...). Por isso, além de
+    # abaixar, registramos um listener de 'volumechange' que segura o volume
+    # baixo enquanto duckOrig existir. O estado fica todo em dataset (DOM),
+    # que é compartilhado mesmo se o JS rodar num "mundo isolado".
     return ("document.querySelectorAll('video').forEach(v=>{"
             "if(v.dataset.duckOrig===undefined){v.dataset.duckOrig=v.volume;}"
-            f"v.volume=Math.min(v.volume,{VOLUME_REDUZIDO}*v.dataset.duckOrig);}});")
+            "const segura=()=>{if(v.dataset.duckOrig===undefined)return;"
+            f"const alvo={VOLUME_REDUZIDO}*parseFloat(v.dataset.duckOrig);"
+            "if(v.volume>alvo+0.001){v.volume=alvo;}};"
+            "if(!v.dataset.duckListen){v.dataset.duckListen='1';"
+            "v.addEventListener('volumechange',segura);}"
+            "segura();});")
 
 
 def js_restaurar():
@@ -108,7 +123,10 @@ def js_restaurar():
                 "if(v.dataset.duckPaused){delete v.dataset.duckPaused;v.play();}});")
     return ("document.querySelectorAll('video').forEach(v=>{"
             "if(v.dataset.duckOrig!==undefined){"
-            "v.volume=parseFloat(v.dataset.duckOrig);delete v.dataset.duckOrig;}});")
+            # apaga duckOrig ANTES de mudar o volume, senão o listener
+            # de 'volumechange' abaixaria de novo
+            "const o=parseFloat(v.dataset.duckOrig);delete v.dataset.duckOrig;"
+            "v.volume=o;}});")
 
 
 def rodar_js_no_youtube(js):
@@ -142,17 +160,22 @@ def main():
     print("Ctrl+C para sair.")
     abaixado = False
     ultimo_som = 0.0
+    ultima_aplicacao = 0.0
 
     try:
         while True:
             if app_vigiado_tocando():
                 ultimo_som = time.time()
                 if not abaixado:
-                    print("🔉 Áudio detectado — abaixando o lo-fi")
+                    print(time.strftime("%H:%M:%S"), "🔉 Áudio detectado — abaixando o lo-fi")
                     rodar_js_no_youtube(js_abaixar())
                     abaixado = True
+                    ultima_aplicacao = time.time()
+                elif time.time() - ultima_aplicacao > REAPLICAR_A_CADA:
+                    rodar_js_no_youtube(js_abaixar())
+                    ultima_aplicacao = time.time()
             elif abaixado and time.time() - ultimo_som > ESPERA_PARA_VOLTAR:
-                print("🔊 Áudio terminou — devolvendo o lo-fi")
+                print(time.strftime("%H:%M:%S"), "🔊 Áudio terminou — devolvendo o lo-fi")
                 rodar_js_no_youtube(js_restaurar())
                 abaixado = False
             time.sleep(INTERVALO)
